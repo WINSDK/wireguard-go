@@ -9,12 +9,14 @@ package main
 
 import (
 	"fmt"
+	"net/netip"
 	"os"
 	"os/signal"
 	"runtime"
 	"strconv"
 
 	"golang.org/x/sys/unix"
+	"golang.zx2c4.com/wireguard/clat"
 	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/device"
 	"golang.zx2c4.com/wireguard/ipc"
@@ -30,7 +32,34 @@ const (
 	ENV_WG_TUN_FD             = "WG_TUN_FD"
 	ENV_WG_UAPI_FD            = "WG_UAPI_FD"
 	ENV_WG_PROCESS_FOREGROUND = "WG_PROCESS_FOREGROUND"
+	ENV_WG_CLAT_IPV6          = "WG_CLAT_IPV6"
+	ENV_WG_CLAT_IPV4          = "WG_CLAT_IPV4"
+	ENV_WG_CLAT_PREFIX        = "WG_CLAT_PREFIX"
 )
+
+// clatConfig reads the CLAT settings. The CLAT is on only when WG_CLAT_IPV6 is set.
+func clatConfig() (clat.Config, bool, error) {
+	v6 := os.Getenv(ENV_WG_CLAT_IPV6)
+	if v6 == "" {
+		return clat.Config{}, false, nil
+	}
+	get := func(key, fallback string) string {
+		if v := os.Getenv(key); v != "" {
+			return v
+		}
+		return fallback
+	}
+	var cfg clat.Config
+	var err error
+	if cfg.IPv6, err = netip.ParseAddr(v6); err != nil {
+		return cfg, true, err
+	}
+	if cfg.IPv4, err = netip.ParseAddr(get(ENV_WG_CLAT_IPV4, "192.0.0.2")); err != nil {
+		return cfg, true, err
+	}
+	cfg.Prefix, err = netip.ParsePrefix(get(ENV_WG_CLAT_PREFIX, "64:ff9b::/96"))
+	return cfg, true, err
+}
 
 func printUsage() {
 	fmt.Printf("Usage: %s [-f/--foreground] INTERFACE-NAME\n", os.Args[0])
@@ -220,6 +249,19 @@ func main() {
 		}
 		process.Release()
 		return
+	}
+
+	if cfg, on, err := clatConfig(); err != nil {
+		logger.Errorf("Bad CLAT settings: %v", err)
+		os.Exit(ExitSetupFailed)
+	} else if on {
+		wrapped, err := clat.Wrap(tdev, cfg)
+		if err != nil {
+			logger.Errorf("Failed to start CLAT: %v", err)
+			os.Exit(ExitSetupFailed)
+		}
+		tdev = wrapped
+		logger.Verbosef("CLAT on: %v <-> %v via %v", cfg.IPv4, cfg.IPv6, cfg.Prefix)
 	}
 
 	device := device.NewDevice(tdev, conn.NewDefaultBind(), logger)
